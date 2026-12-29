@@ -53,28 +53,31 @@ export default function App() {
     );
   }, [status]);
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (): Promise<boolean> => {
     try {
       const next = await api.status();
       setStatus(next);
       setAuthRequired(false);
       setFatalError(null);
+      return true;
     } catch (err) {
       if (err instanceof ApiAuthError) {
         setAuthRequired(true);
-        return;
+        return false;
       }
       setFatalError(err instanceof Error ? err.message : String(err));
+      return true;
     }
   }, []);
 
   useEffect(() => {
+    if (authRequired) return;
     let stopped = false;
     let handle: number | undefined;
     const loop = async () => {
       if (stopped) return;
-      await loadStatus();
-      if (stopped) return;
+      const shouldContinue = await loadStatus();
+      if (stopped || !shouldContinue) return;
       handle = window.setTimeout(loop, pendingRef.current ? 1200 : 2500);
     };
     loop();
@@ -82,7 +85,7 @@ export default function App() {
       stopped = true;
       if (handle !== undefined) window.clearTimeout(handle);
     };
-  }, [loadStatus]);
+  }, [authRequired, loadStatus]);
 
   const submitToken = () => {
     setApiKey(tokenInput);

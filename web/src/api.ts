@@ -59,10 +59,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...((init.headers as Record<string, string>) || {}),
   });
   const res = await fetch(path, { ...init, headers });
-  if (res.status === 401) {
-    throw new ApiAuthError();
-  }
   const data = await parseBody(res);
+  if (res.status === 401 && data?.error?.code === 'invalid_api_key') {
+    throw new ApiAuthError(data?.error?.message);
+  }
   if (!res.ok) {
     const message = data?.error?.message || `请求失败 (HTTP ${res.status})`;
     throw new ApiError(message, res.status, data?.error?.code);
