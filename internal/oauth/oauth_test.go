@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -184,6 +185,7 @@ func TestLoopbackExchangeDPoPRefreshNonceAndRevoke(t *testing.T) {
 
 	var mu sync.Mutex
 	refreshCalls := 0
+	var refreshJTIs []string
 	nonceForIDToken := ""
 	lastRefreshIAT := int64(0)
 
@@ -238,6 +240,9 @@ func TestLoopbackExchangeDPoPRefreshNonceAndRevoke(t *testing.T) {
 			mu.Lock()
 			refreshCalls++
 			call := refreshCalls
+			if jti, ok := dpopPayload["jti"].(string); ok {
+				refreshJTIs = append(refreshJTIs, jti)
+			}
 			mu.Unlock()
 			if iat, ok := dpopPayload["iat"].(float64); ok {
 				mu.Lock()
@@ -339,6 +344,17 @@ func TestLoopbackExchangeDPoPRefreshNonceAndRevoke(t *testing.T) {
 		t.Fatal("expected second callback submission to fail")
 	}
 
+	// Loopback listener must be closed once the attempt is claimed, releasing the port.
+	parsedRedirect, err := url.Parse(started.RedirectURI)
+	if err != nil {
+		t.Fatalf("parse redirect uri: %v", err)
+	}
+	rebound, err := net.Listen("tcp", parsedRedirect.Host)
+	if err != nil {
+		t.Fatalf("loopback listener leaked on %s: %v", parsedRedirect.Host, err)
+	}
+	_ = rebound.Close()
+
 	credPath := filepath.Join(dataDir, "credentials.json")
 	info, err := os.Stat(credPath)
 	if err != nil {
@@ -415,9 +431,17 @@ func TestLoopbackExchangeDPoPRefreshNonceAndRevoke(t *testing.T) {
 	fresh.mu.Unlock()
 	mu.Lock()
 	iat := lastRefreshIAT
+	jtis := append([]string(nil), refreshJTIs...)
 	mu.Unlock()
 	if iat < nowBefore+90 || iat > nowBefore+180 {
 		t.Fatalf("clock-skew retry iat = %d, expected around now+120 (%d)", iat, nowBefore+120)
+	}
+	seenJTIs := map[string]bool{}
+	for _, jti := range jtis {
+		if jti == "" || seenJTIs[jti] {
+			t.Fatalf("expected unique non-empty DPoP jti per refresh attempt, got %v", jtis)
+		}
+		seenJTIs[jti] = true
 	}
 
 	result := fresh.RevokeAndLogout()

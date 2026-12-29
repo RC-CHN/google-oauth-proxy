@@ -667,7 +667,7 @@ func (s *Store) serveLoopback(ln net.Listener, attemptID string) {
 
 func (s *Store) handleLoopbackConn(conn net.Conn, attemptID string) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	reader := bufio.NewReader(io.LimitReader(conn, 64*1024))
 
 	statusLine := "400 Bad Request"
@@ -682,6 +682,7 @@ func (s *Store) handleLoopbackConn(conn net.Conn, attemptID string) {
 				break
 			}
 		}
+		_ = conn.SetReadDeadline(time.Time{})
 		parts := strings.Fields(strings.TrimSpace(requestLine))
 		if len(parts) < 2 || !strings.EqualFold(parts[0], "GET") {
 			statusLine = "405 Method Not Allowed"
@@ -717,6 +718,7 @@ func (s *Store) handleLoopbackConn(conn net.Conn, attemptID string) {
 		"HTTP/1.1 %s\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		statusLine, len(page), page,
 	)
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, _ = conn.Write([]byte(response))
 }
 
@@ -734,6 +736,7 @@ func (s *Store) completeAttemptFromParams(attemptID string, params url.Values) (
 	var code, clientID, clientSecret, verifier, redirectURI, nonce string
 	var exchangeGen uint64
 	var attempt *loginAttempt
+	var toClose net.Listener
 
 	s.mu.Lock()
 	attempt = s.attempt
@@ -743,15 +746,14 @@ func (s *Store) completeAttemptFromParams(attemptID string, params url.Values) (
 	}
 	if !s.now().Before(attempt.ExpiresAt) {
 		// Detach the listener now; close after releasing the lock.
-		ln := s.detachAttemptLocked(attempt, "expired", "Sign-in attempt expired.")
-		_ = ln
+		toClose = s.detachAttemptLocked(attempt, "expired", "Sign-in attempt expired.")
 		expiredErr = NewError("expired", "Sign-in attempt expired.")
 	} else if subtle.ConstantTimeCompare([]byte(state), []byte(attempt.State)) != 1 {
 		s.mu.Unlock()
 		return nil, NewError("invalid_state", "OAuth state mismatch. Please start a fresh sign-in.")
 	} else {
 		// Atomically claim the attempt before performing any network exchange.
-		_ = s.detachAttemptLocked(attempt, "", "")
+		toClose = s.detachAttemptLocked(attempt, "", "")
 		switch {
 		case len(errorsList) > 0:
 			errCode := strings.TrimSpace(errorsList[0])
@@ -777,6 +779,7 @@ func (s *Store) completeAttemptFromParams(attemptID string, params url.Values) (
 		}
 	}
 	s.mu.Unlock()
+	closeListener(toClose)
 
 	if expiredErr != nil {
 		return nil, expiredErr
@@ -867,16 +870,10 @@ func (s *Store) exchangeCode(code, verifier, redirectURI, nonce, clientID, clien
 }
 
 func (s *Store) requestToken(form url.Values, key *ecdsa.PrivateKey, refreshing bool, dpopNonce string) (*tokenResponse, error) {
-	jti := ""
-	if refreshing {
-		random, err := RandomTokenURLSafe(24)
-		if err != nil {
-			return nil, err
-		}
-		jti = random
-	} else {
+	exchangeJTI := ""
+	if !refreshing {
 		sum := sha256.Sum256([]byte(form.Get("code")))
-		jti = b64url(sum[:])
+		exchangeJTI = b64url(sum[:])
 	}
 
 	nonce := dpopNonce
@@ -888,8 +885,14 @@ func (s *Store) requestToken(form url.Values, key *ecdsa.PrivateKey, refreshing 
 	var payload map[string]any
 	var lastErr error
 	for retry := 0; retry < 3; retry++ {
+		jti := exchangeJTI
 		proofNonce := ""
 		if refreshing {
+			random, err := RandomTokenURLSafe(24)
+			if err != nil {
+				return nil, err
+			}
+			jti = random
 			proofNonce = nonce
 		}
 		proof, err := BuildDPoPProof(key, jti, s.tokenURL, http.MethodPost, proofNonce, skewSeconds)
