@@ -1,0 +1,10 @@
+.git
+.github
+.rcoder
+bin
+build
+dist
+data
+references
+web/node_modules
+web/dist

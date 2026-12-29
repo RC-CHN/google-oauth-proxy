@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag for this run (for example v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    env:
+      DEFAULT_CLIENT_ID: ${{ secrets.DEFAULT_CLIENT_ID || vars.DEFAULT_CLIENT_ID }}
+      DEFAULT_CLIENT_SECRET: ${{ secrets.DEFAULT_CLIENT_SECRET || vars.DEFAULT_CLIENT_SECRET }}
+      DEFAULT_USER_AGENT: ${{ secrets.DEFAULT_USER_AGENT || vars.DEFAULT_USER_AGENT }}
+      DEFAULT_ACCEPT: ${{ secrets.DEFAULT_ACCEPT || vars.DEFAULT_ACCEPT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+
+      - name: Resolve release version
+        id: release
+        run: |
+          set -euo pipefail
+          file_tag="v$(tr -d '[:space:]' < VERSION)"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            requested="${GITHUB_REF_NAME}"
+          else
+            requested="${{ inputs.tag }}"
+          fi
+          if [ "$requested" != "$file_tag" ]; then
+            echo "release tag '${requested}' does not match VERSION file (${file_tag})" >&2
+            exit 1
+          fi
+          subject="$(git log -1 --format=%s HEAD)"
+          expected="chore: release ${file_tag}"
+          if [ "$subject" != "$expected" ]; then
+            echo "release tag ${file_tag} must point to a commit titled '${expected}' (found '${subject}')" >&2
+            exit 1
+          fi
+          tags_at_head="$(git tag --points-at HEAD | sort)"
+          if [ "$tags_at_head" != "${file_tag}" ]; then
+            echo "release commit must be unique to ${file_tag}; tags at HEAD: ${tags_at_head//$'\n'/, }" >&2
+            exit 1
+          fi
+          echo "tag=${file_tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build WebUI
+        run: make web
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Cross-compile release archives
+        env:
+          VERSION: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p build dist
+          ldflags="-s -w -X main.version=${VERSION}"
+          ldflags="${ldflags} -X 'google-oauth-proxy/internal/config.DefaultClientID=${DEFAULT_CLIENT_ID:-}'"
+          ldflags="${ldflags} -X 'google-oauth-proxy/internal/config.DefaultClientSecret=${DEFAULT_CLIENT_SECRET:-}'"
+          ldflags="${ldflags} -X 'google-oauth-proxy/internal/config.DefaultUserAgent=${DEFAULT_USER_AGENT:-}'"
+          ldflags="${ldflags} -X 'google-oauth-proxy/internal/config.DefaultAccept=${DEFAULT_ACCEPT:-}'"
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<<"$target"
+            name="google-oauth-proxy-${VERSION}-${goos}-${goarch}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            outdir="build/${name}"
+            mkdir -p "$outdir"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "${ldflags}" \
+              -o "${outdir}/google-oauth-proxy${ext}" ./cmd/google-oauth-proxy
+            cp README.md LICENSE "$outdir/"
+            if [ "$goos" = "windows" ]; then
+              (cd build && zip -qr "../dist/${name}.zip" "$name")
+            else
+              tar -czf "dist/${name}.tar.gz" -C build "$name"
+            fi
+          done
+          (cd dist && sha256sum ./* > SHA256SUMS)
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          files: dist/*
+          generate_release_notes: true
+
+      - name: Determine container image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract container metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.tag }}
+            type=raw,value=latest
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.release.outputs.tag }}
+            DEFAULT_CLIENT_ID=${{ env.DEFAULT_CLIENT_ID }}
+            DEFAULT_CLIENT_SECRET=${{ env.DEFAULT_CLIENT_SECRET }}
+            DEFAULT_USER_AGENT=${{ env.DEFAULT_USER_AGENT }}
+            DEFAULT_ACCEPT=${{ env.DEFAULT_ACCEPT }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
