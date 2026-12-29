@@ -312,6 +312,33 @@ func TestSanitizeToolSchemaRefsDeterministicAndImmutability(t *testing.T) {
 	if _, err := SanitizeToolSchema(unresolvable, "broken"); err == nil || !strings.Contains(err.Error(), "unresolvable") {
 		t.Fatalf("expected unresolvable $ref error, got %v", err)
 	}
+	// Exponential DAG expansion via $ref (10 levels, 3-way fanout -> 3^10 > 4096 nodes) must hit node budget.
+	defs := map[string]any{
+		"L0": map[string]any{"type": "string"},
+	}
+	for i := 1; i <= 10; i++ {
+		prev := "#/$defs/L" + string(rune('0'+i-1))
+		name := "L" + string(rune('0'+i))
+		if i == 10 {
+			name = "L10"
+		}
+		defs[name] = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"a": map[string]any{"$ref": prev},
+				"b": map[string]any{"$ref": prev},
+				"c": map[string]any{"$ref": prev},
+			},
+		}
+	}
+	dag := map[string]any{
+		"type":       "object",
+		"$defs":      defs,
+		"properties": map[string]any{"root": map[string]any{"$ref": "#/$defs/L10"}},
+	}
+	if _, err := SanitizeToolSchema(dag, "bomb"); err == nil || !strings.Contains(err.Error(), "maximum expanded size") {
+		t.Fatalf("expected expanded size limit error, got %v", err)
+	}
 	if cleaned, err := SanitizeToolSchema("not-a-map", "weird"); err != nil || cleaned["type"] != "object" {
 		t.Fatalf("non-map schema should fall back to object schema: %v err=%v", cleaned, err)
 	}

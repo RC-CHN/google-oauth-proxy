@@ -210,13 +210,26 @@ func FormatHTTPError(statusCode int, bodyText, modelID, retryAfter string) strin
 	return "Google Interactions API error HTTP " + itoa(int64(statusCode)) + retryNote + ": " + snippet
 }
 
+const (
+	maxSchemaDepth = 32
+	maxSchemaNodes = 4096
+)
+
 // SanitizeToolSchema resolves local JSON Schema $ref pointers and removes
 // keywords unsupported by Google Interactions.
 func SanitizeToolSchema(schema any, toolName string) (map[string]any, error) {
-	return sanitizeSchema(schema, toolName, nil, map[string]bool{})
+	nodes := 0
+	return sanitizeSchema(schema, toolName, nil, map[string]bool{}, 0, &nodes)
 }
 
-func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[string]bool) (map[string]any, error) {
+func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[string]bool, depth int, nodes *int) (map[string]any, error) {
+	if depth > maxSchemaDepth {
+		return nil, fmt.Errorf("tool '%s' schema exceeds maximum nesting depth (%d)", toolName, maxSchemaDepth)
+	}
+	*nodes++
+	if *nodes > maxSchemaNodes {
+		return nil, fmt.Errorf("tool '%s' schema exceeds maximum expanded size (%d nodes)", toolName, maxSchemaNodes)
+	}
 	m, ok := schema.(map[string]any)
 	if !ok {
 		return map[string]any{"type": "object", "properties": map[string]any{}}, nil
@@ -248,7 +261,7 @@ func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[s
 			nextSeen[k] = v
 		}
 		nextSeen[ref] = true
-		return sanitizeSchema(merged, toolName, root, nextSeen)
+		return sanitizeSchema(merged, toolName, root, nextSeen, depth+1, nodes)
 	}
 
 	cleaned := make(map[string]any, len(m))
@@ -259,7 +272,7 @@ func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[s
 		case "additionalProperties":
 			// Drop boolean additionalProperties, but preserve typed dict schemas.
 			if vm, ok := value.(map[string]any); ok {
-				s, err := sanitizeSchema(vm, toolName, root, seen)
+				s, err := sanitizeSchema(vm, toolName, root, seen, depth+1, nodes)
 				if err != nil {
 					return nil, err
 				}
@@ -269,7 +282,7 @@ func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[s
 			if props, ok := value.(map[string]any); ok {
 				out := make(map[string]any, len(props))
 				for name, val := range props {
-					s, err := sanitizeSchema(val, toolName, root, seen)
+					s, err := sanitizeSchema(val, toolName, root, seen, depth+1, nodes)
 					if err != nil {
 						return nil, err
 					}
@@ -292,7 +305,7 @@ func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[s
 			}
 		case "items":
 			if vm, ok := value.(map[string]any); ok {
-				s, err := sanitizeSchema(vm, toolName, root, seen)
+				s, err := sanitizeSchema(vm, toolName, root, seen, depth+1, nodes)
 				if err != nil {
 					return nil, err
 				}
@@ -305,7 +318,7 @@ func sanitizeSchema(schema any, toolName string, root map[string]any, seen map[s
 				out := make([]any, 0, len(arr))
 				for _, item := range arr {
 					if vm, ok := item.(map[string]any); ok {
-						s, err := sanitizeSchema(vm, toolName, root, seen)
+						s, err := sanitizeSchema(vm, toolName, root, seen, depth+1, nodes)
 						if err != nil {
 							return nil, err
 						}
