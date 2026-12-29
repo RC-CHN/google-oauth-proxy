@@ -12,11 +12,14 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google-oauth-proxy/internal/config"
@@ -267,8 +270,20 @@ func (h *Handler) callOnce(ctx context.Context, cfg config.Config, payload []byt
 	}
 	endpoint := base + "/interactions:createPerUserQuota"
 
+	idle := time.Duration(cfg.Timeout) * time.Second
+	if idle <= 0 {
+		idle = config.DefaultTimeout * time.Second
+	}
+
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var timedOut atomic.Bool
+	idleTimer := time.AfterFunc(idle, func() {
+		timedOut.Store(true)
+		cancel()
+	})
+	defer idleTimer.Stop()
+
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, &callError{apiErr: &interactions.APIError{Message: "failed to build upstream request: " + err.Error()}}
@@ -278,17 +293,26 @@ func (h *Handler) callOnce(ctx context.Context, cfg config.Config, payload []byt
 		httpReq.Header[key] = values
 	}
 
-	client := h.getHTTPClient(cfg.Proxy, false)
+	client := h.getHTTPClient(cfg.Proxy, false, false)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, &callError{apiErr: &interactions.APIError{StatusCode: 499, Message: "client disconnected"}}
+		}
+		if timedOut.Load() {
+			return nil, &callError{
+				apiErr: &interactions.APIError{
+					StatusCode: http.StatusGatewayTimeout,
+					Message:    fmt.Sprintf("Google Interactions API timed out after %s waiting for response", idle),
+				},
+			}
 		}
 		return nil, &callError{
 			apiErr:    &interactions.APIError{Message: "network error contacting Google Interactions API: " + err.Error()},
 			transport: true,
 		}
 	}
+	idleTimer.Reset(idle)
 	if resp.StatusCode >= 400 {
 		bodyText := interactions.ReadErrorBody(resp)
 		resp.Body.Close()
@@ -302,11 +326,7 @@ func (h *Handler) callOnce(ctx context.Context, cfg config.Config, payload []byt
 		}
 	}
 
-	idle := time.Duration(cfg.Timeout) * time.Second
-	if idle <= 0 {
-		idle = config.DefaultTimeout * time.Second
-	}
-	body := newIdleTimeoutBody(resp.Body, idle, cancel)
+	body := newIdleTimeoutBody(resp.Body, idle, idleTimer)
 	defer body.Close()
 
 	session := interactions.NewStreamSession(targetModel, onDelta)
@@ -320,6 +340,15 @@ func (h *Handler) callOnce(ctx context.Context, cfg config.Config, payload []byt
 			if errors.Is(readErr, interactions.ErrFrameTooLarge) {
 				return nil, &callError{
 					apiErr:  &interactions.APIError{Message: readErr.Error()},
+					emitted: session.EmittedAny(),
+				}
+			}
+			if timedOut.Load() {
+				return nil, &callError{
+					apiErr: &interactions.APIError{
+						StatusCode: http.StatusGatewayTimeout,
+						Message:    fmt.Sprintf("Google Interactions stream timed out after %s of inactivity", idle),
+					},
 					emitted: session.EmittedAny(),
 				}
 			}
@@ -358,17 +387,87 @@ func (h *Handler) callOnce(ctx context.Context, cfg config.Config, payload []byt
 	return result, nil
 }
 
-func (h *Handler) getHTTPClient(proxy string, allowRedirects bool) *http.Client {
-	if h.factory != nil && !allowRedirects {
-		return h.factory(proxy)
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isDisallowedImageIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return !addr.IsGlobalUnicast() ||
+		addr.IsPrivate() ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func validateImageURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("image URL is empty")
 	}
-	if h.factory != nil && allowRedirects {
-		// Tests that inject a client usually want image fetches to work against the same fake transport.
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("image URL scheme %q is not allowed", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return errors.New("image URL host is empty")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return errors.New("remote image URL must not target localhost")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isDisallowedImageIP(addr) {
+			return errors.New("remote image URL must not target a private or loopback IP address")
+		}
+	}
+	return nil
+}
+
+func safeImageDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+	}
+	allowed := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parsed, ok := netip.AddrFromSlice(ip.IP)
+		if !ok || isDisallowedImageIP(parsed) {
+			return nil, errors.New("remote image URL resolved to a disallowed private or loopback IP address")
+		}
+		allowed = append(allowed, net.JoinHostPort(parsed.Unmap().String(), port))
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, target := range allowed {
+		conn, dialErr := dialer.DialContext(ctx, network, target)
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func (h *Handler) getHTTPClient(proxy string, allowRedirects, directImageDial bool) *http.Client {
+	if h.factory != nil {
 		return h.factory(proxy)
 	}
 	key := proxy
 	if allowRedirects {
-		key = "redirects:" + proxy
+		if directImageDial {
+			key = "redirects:direct"
+		} else {
+			key = "redirects:" + proxy
+		}
 	}
 	h.clientsMu.Lock()
 	defer h.clientsMu.Unlock()
@@ -377,7 +476,10 @@ func (h *Handler) getHTTPClient(proxy string, allowRedirects bool) *http.Client 
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 0
-	if proxy != "" {
+	if directImageDial {
+		transport.Proxy = nil
+		transport.DialContext = safeImageDialContext
+	} else if proxy != "" {
 		if u, err := url.Parse(proxy); err == nil {
 			transport.Proxy = http.ProxyURL(u)
 		} else {
@@ -390,11 +492,11 @@ func (h *Handler) getHTTPClient(proxy string, allowRedirects bool) *http.Client 
 	if !allowRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	} else {
-		client.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) > maxImageRedirects {
 				return errors.New("too many image redirects")
 			}
-			return nil
+			return validateImageURL(req.URL)
 		}
 	}
 	h.clients[key] = client
@@ -409,7 +511,16 @@ func (h *Handler) fetchImage(ctx context.Context, rawURL string) (string, string
 	if err != nil {
 		return "", "", err
 	}
-	client := h.getHTTPClient(cfg.Proxy, true)
+	if err := validateImageURL(req.URL); err != nil {
+		return "", "", err
+	}
+	directDial := false
+	if cfg.Proxy == "" {
+		if proxyURL, proxyErr := http.ProxyFromEnvironment(req); proxyErr == nil && proxyURL == nil {
+			directDial = true
+		}
+	}
+	client := h.getHTTPClient(cfg.Proxy, true, directDial)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", err
@@ -432,7 +543,7 @@ func (h *Handler) fetchImage(ctx context.Context, rawURL string) (string, string
 		}
 	}
 	if mimeType == "" {
-		mimeType = "image/jpeg"
+		mimeType = http.DetectContentType(data)
 	}
 	if !strings.HasPrefix(mimeType, "image/") {
 		return "", "", fmt.Errorf("remote URL returned non-image content type %q", mimeType)
@@ -636,10 +747,8 @@ type idleTimeoutBody struct {
 	d     time.Duration
 }
 
-func newIdleTimeoutBody(body io.ReadCloser, d time.Duration, cancel context.CancelFunc) io.ReadCloser {
-	b := &idleTimeoutBody{ReadCloser: body, d: d}
-	b.timer = time.AfterFunc(d, cancel)
-	return b
+func newIdleTimeoutBody(body io.ReadCloser, d time.Duration, timer *time.Timer) io.ReadCloser {
+	return &idleTimeoutBody{ReadCloser: body, d: d, timer: timer}
 }
 
 func (b *idleTimeoutBody) Read(p []byte) (int, error) {

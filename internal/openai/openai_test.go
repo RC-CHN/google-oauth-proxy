@@ -1142,3 +1142,70 @@ func TestSanitizeToolSchemaViaBuildPayloadPreservesInputForCallers(t *testing.T)
 		t.Fatalf("caller required slice mutated: %v", origReq)
 	}
 }
+
+func TestHeaderWaitTimeoutAndImageFetchSecurity(t *testing.T) {
+	// Upstream hanging before sending response headers must hit cfg.Timeout -> 504.
+	unblock := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(unblock)
+		up.Close()
+	}()
+
+	mgr := newTestManager(t, func(cfg *config.Config) {
+		cfg.APIBase = up.URL + "/v1beta"
+		cfg.Timeout = 1
+	})
+	mux := newTestHandler(t, mgr, &fakeTokens{token: "tok"})
+	proxy := httptest.NewServer(mux)
+	defer proxy.Close()
+
+	resp := postChat(t, proxy.URL+"/v1/chat/completions", `{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}`)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(raw), "timed out") {
+		t.Fatalf("expected 504 timeout, got status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// fetchImage must block loopback, private, metadata, and localhost targets.
+	h := NewHandler(mgr, &fakeTokens{token: "tok"}, HandlerOptions{Logger: log.New(io.Discard, "", 0)})
+	for _, blocked := range []string{
+		"http://127.0.0.1:8080/api/config",
+		"http://localhost:8080/api/config",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/secret.png",
+		"http://[::1]:8080/",
+		"http://100.64.0.1/internal.png",
+	} {
+		if _, _, err := h.fetchImage(context.Background(), blocked); err == nil {
+			t.Errorf("fetchImage(%q) should have been blocked", blocked)
+		}
+	}
+
+	// Missing Content-Type header with non-image body must be rejected (no image/jpeg default).
+	fakeClient := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(`{"secret":"not-an-image"}`)),
+			}, nil
+		}),
+	}
+	hMock := NewHandler(mgr, &fakeTokens{token: "tok"}, HandlerOptions{
+		Logger:            log.New(io.Discard, "", 0),
+		HTTPClientFactory: func(string) *http.Client { return fakeClient },
+	})
+	if _, _, err := hMock.fetchImage(context.Background(), "https://example.com/secret"); err == nil || !strings.Contains(err.Error(), "non-image") {
+		t.Fatalf("expected non-image rejection for missing Content-Type text body, got %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
