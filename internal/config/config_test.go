@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestDefaultUsesBuildInjectedValues(t *testing.T) {
 	prevID, prevSecret := DefaultClientID, DefaultClientSecret
@@ -43,5 +48,19 @@ func TestDefaultUsesBuildInjectedValues(t *testing.T) {
 	empty := Default()
 	if len(empty.CustomHeaders) != 0 {
 		t.Fatalf("expected no default headers, got %v", empty.CustomHeaders)
+	}
+}
+
+func TestOpenRejectsSymlinkedConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "elsewhere.json")
+	if err := os.WriteFile(target, []byte(`{"client_id":"other"}`), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "config.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "symlinked config file") {
+		t.Fatalf("expected symlinked config error, got %v", err)
 	}
 }

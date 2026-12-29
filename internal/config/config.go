@@ -206,6 +206,13 @@ func Open(dataDir string) (*Manager, error) {
 	}
 
 	path := filepath.Join(dataDir, "config.json")
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing to use symlinked config file: %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	cfg := Default()
 	if data, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
@@ -260,6 +267,12 @@ func saveAtomic(path string, cfg Config) error {
 		return err
 	}
 	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write into symlinked data directory: %s", dir)
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlinked config file: %s", path)
+	}
 	tmp := filepath.Join(dir, ".config."+hex.EncodeToString(nonce[:])+".tmp")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
