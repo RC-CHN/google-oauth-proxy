@@ -209,6 +209,7 @@ func TestStatusConfigAndStatic(t *testing.T) {
 		{"bad timeout", map[string]any{"timeout": 0}, "invalid_timeout"},
 		{"bad thinking", map[string]any{"thinking_level": "turbo"}, "invalid_thinking_level"},
 		{"bad proxy", map[string]any{"proxy": "ftp://example.com"}, "invalid_proxy"},
+		{"malformed proxy url", map[string]any{"proxy": "://bad"}, "invalid_proxy"},
 	}
 	for _, tc := range badUpdates {
 		resp, body := doJSON(t, http.MethodPut, ts.URL+"/api/config", tc.body, nil)
@@ -509,5 +510,35 @@ func TestConfigClientSecretKeepAndClear(t *testing.T) {
 	}, nil)
 	if resp.StatusCode != 200 || body["client_secret_configured"] != false {
 		t.Fatalf("secret should be cleared: status=%d body=%v", resp.StatusCode, body)
+	}
+}
+
+func TestCrossOriginCSRFProtection(t *testing.T) {
+	ts, _, _ := newTestServer(t)
+
+	// Cross-site POST (simple request without preflight) must be rejected with 403.
+	resp, body := doJSON(t, http.MethodPost, ts.URL+"/api/logout", nil, map[string]string{
+		"Origin":         "https://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+	})
+	if resp.StatusCode != http.StatusForbidden || errCode(body) != "cross_origin_forbidden" {
+		t.Fatalf("cross-site POST /api/logout: status=%d body=%v", resp.StatusCode, body)
+	}
+
+	// Mismatched Origin alone (e.g. different local port) must also be rejected on /v1/*.
+	resp, body = doJSON(t, http.MethodPost, ts.URL+"/v1/chat/completions", map[string]any{}, map[string]string{
+		"Origin": "http://127.0.0.1:9999",
+	})
+	if resp.StatusCode != http.StatusForbidden || errCode(body) != "cross_origin_forbidden" {
+		t.Fatalf("mismatched origin POST /v1/chat/completions: status=%d body=%v", resp.StatusCode, body)
+	}
+
+	// Same-origin browser request succeeds.
+	resp, _ = doJSON(t, http.MethodPost, ts.URL+"/api/logout", nil, map[string]string{
+		"Origin":         ts.URL,
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("same-origin POST /api/logout: status=%d", resp.StatusCode)
 	}
 }

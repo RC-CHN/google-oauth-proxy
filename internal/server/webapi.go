@@ -184,9 +184,12 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		proxy := strings.TrimSpace(*req.Proxy)
 		if proxy != "" {
 			parsed, parseErr := url.Parse(proxy)
+			if parseErr != nil || parsed.Host == "" {
+				writeServerError(w, http.StatusBadRequest, "invalid_request_error", "invalid_proxy", "proxy must be a valid http(s):// or socks5(h):// URL.")
+				return
+			}
 			scheme := strings.ToLower(parsed.Scheme)
-			if parseErr != nil || parsed.Host == "" ||
-				(scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h") {
+			if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
 				writeServerError(w, http.StatusBadRequest, "invalid_request_error", "invalid_proxy", "proxy must be a valid http(s):// or socks5(h):// URL.")
 				return
 			}
